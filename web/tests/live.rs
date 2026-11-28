@@ -356,3 +356,28 @@ async fn with_contracts_off_every_value_passes_and_the_receivers_guess() {
     until("checked again", 2000, || view(&hub).frames_total == 7).await;
     assert_eq!(view(&hub).frames[0].verdict.as_deref(), Some("upgraded"));
 }
+
+#[wasm_bindgen_test]
+async fn public_relay_reads_the_migrated_record() {
+    let hub = LiveHub::start(String::new()).await;
+    let node = hub.node("here".into()).await.unwrap();
+    node.flash("v1".into()).await.unwrap();
+    sleep(30).await;
+    node.send(217);
+    until("reading admitted", 2000, || view(&hub).admitted.is_some()).await;
+    let request = |method: &str| {
+        serde_json::json!({
+            "t": "req", "id": 17, "method": method, "params": {"name": "live.here.power"}
+        })
+        .to_string()
+    };
+    let get = hub.read_aimx_frame(request("record.get")).await.unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&get).unwrap();
+    assert_eq!(reply["id"], 17);
+    assert_eq!(reply["ok"]["value"]["power_mw"], 217000);
+    let set = hub.read_aimx_frame(request("record.set")).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&set).unwrap()["err"],
+        "denied"
+    );
+}

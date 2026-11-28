@@ -28,6 +28,7 @@ pub fn route<R: Runtime>(b: &mut AimDbBuilder, place: &str) {
     b.configure(k, |r| {
         // The page reads the latest admitted value.
         buf::<R, _, _>(r, BufferCfg::SingleLatest)
+            .with_remote_access()
             .link_from_key()
             .with_link_codec(CODEC)
             .with_envelope(EnvelopeCarrier::Inline)
