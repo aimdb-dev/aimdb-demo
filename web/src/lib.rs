@@ -259,6 +259,44 @@ pub struct LiveHub {
 
 #[wasm_bindgen]
 impl LiveHub {
+    /// Answer a public MCP relay frame against this hub's live records.
+    /// These read-only calls carry all their parameters in each frame.
+    #[wasm_bindgen(js_name = readAimxFrame)]
+    pub async fn read_aimx_frame(&self, frame: String) -> Result<String, JsError> {
+        use aimdb_core::remote::AimxConfig;
+        use aimdb_core::session::aimx::{AimxCodec, AimxDispatch};
+        use aimdb_core::session::{Dispatch, EnvelopeCodec, Inbound, Outbound, RpcError};
+
+        let inbound = AimxCodec
+            .decode(frame.as_bytes())
+            .map_err(|_| JsError::new("invalid AimX frame"))?;
+        let reply = match inbound {
+            Inbound::Ping => Outbound::Pong,
+            Inbound::Request { id, method, params } => {
+                let result = match method.as_str() {
+                    "hello" | "record.list" | "record.get" => {
+                        let dispatch = AimxDispatch::new(
+                            Arc::new(self.hub.db.clone()),
+                            AimxConfig::uds_default(),
+                        );
+                        dispatch
+                            .open(&Default::default())
+                            .call(&method, params)
+                            .await
+                    }
+                    _ => Err(RpcError::Denied),
+                };
+                Outbound::Reply { id, result }
+            }
+            _ => return Err(JsError::new("unsupported public relay frame")),
+        };
+        let mut bytes = Vec::new();
+        AimxCodec
+            .encode(reply, &mut bytes)
+            .map_err(|_| JsError::new("invalid AimX reply"))?;
+        Ok(String::from_utf8(bytes)?)
+    }
+
     /// `bus_url`: the relay's `/bus/<code>?as=hq`, or empty for a hub with
     /// only local nodes. The hub only listens: its own nodes' frames stay
     /// in the page, so the fleet never reaches a visitor's phone.
