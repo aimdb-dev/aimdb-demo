@@ -5,6 +5,7 @@
 members = [
     "contracts/r1",
     "contracts/r2",
+    "contracts/r3",
     "contracts/exhibits/v3",
     "contracts/exhibits/unbumped",
     "protocol",
@@ -29,9 +30,13 @@ aimdb-core = { git = "https://github.com/aimdb-dev/aimdb.git", rev = "2036ae1", 
 aimdb-data-contracts = { git = "https://github.com/aimdb-dev/aimdb.git", rev = "2036ae1", default-features = false }
 aimdb-wasm-adapter = { git = "https://github.com/aimdb-dev/aimdb.git", rev = "2036ae1", default-features = false }
 serde = { version = "1.0", default-features = false, features = ["derive"] }
+# The simulated fleet's RNG (contracts/r3, feature `simulatable`). The same
+# major version as aimdb-data-contracts; `SmallRng` needs no features.
+rand = { version = "0.10.1", default-features = false }
 
 contracts-r1 = { path = "contracts/r1" }
 contracts-r2 = { path = "contracts/r2" }
+contracts-r3 = { path = "contracts/r3" }
 exhibit-v3 = { path = "contracts/exhibits/v3" }
 exhibit-unbumped = { path = "contracts/exhibits/unbumped" }
 line-protocol = { path = "protocol" }

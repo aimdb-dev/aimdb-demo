@@ -21,9 +21,15 @@ serde-wasm-bindgen = "0.6"
 serde_json = "1"
 line-protocol = { workspace = true }
 wasm-bindgen-futures = "0.4"
+# The simulated fleet (DESIGN.md §5): revision 3's dev-only `impl
+# Simulatable`. Only this bundle enables it; node-web must not
+# (scripts/check-no-sim.sh).
+contracts-r3 = { workspace = true, features = ["simulatable"] }
+aimdb-data-contracts = { workspace = true, features = ["simulatable"] }
+aimdb-wasm-adapter = { workspace = true, features = ["wasm-runtime"] }
+rand = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
-aimdb-wasm-adapter = { workspace = true, features = ["wasm-runtime"] }
 web-sys = { version = "0.3", features = ["Window"] }

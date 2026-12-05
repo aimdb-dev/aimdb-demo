@@ -12,9 +12,13 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 /// Each lock, relative to the repository root, and what it is.
-const LOCKS: [(&str, &str); 4] = [
+const LOCKS: [(&str, &str); 5] = [
     ("contracts/r1", "revision 1"),
     ("contracts/r2", "revision 2"),
+    (
+        "contracts/r3",
+        "revision 3: revision 2's shapes, plus a dev-only Simulatable impl",
+    ),
     (
         "contracts/exhibits/v3",
         "exhibit: firmware newer than the hub",

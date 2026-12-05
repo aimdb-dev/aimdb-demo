@@ -1,0 +1,20 @@
+[package]
+name = "contracts-r3"
+description = "Contract revision 3 of power_reading: revision 2's shapes, plus a dev-only Simulatable impl. Immutable once merged: a change is a new revision."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Dev tier (aimdb design 041): never a default feature. `rand` is the tracer
+# scripts/check-no-sim.sh looks for in the phone bundle.
+simulatable = ["aimdb-data-contracts/simulatable", "dep:rand"]
+
+[dependencies]
+aimdb-data-contracts = { workspace = true, features = ["migratable", "linkable-postcard"] }
+serde = { workspace = true }
+rand = { workspace = true, optional = true }
+
+[dev-dependencies]
+aimdb-data-contracts = { workspace = true, features = ["lock"] }
