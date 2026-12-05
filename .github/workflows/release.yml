@@ -25,7 +25,9 @@ jobs:
       - name: wasm-bindgen-cli
         run: cargo install --locked wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION"
       - name: Tests
-        run: cargo test --workspace --features live-graphs/hub
+        run: cargo test --workspace --features live-graphs/hub,contracts-r3/simulatable
+      - name: The phone bundle carries no simulation code
+        run: scripts/check-no-sim.sh
       - name: Bundles
         run: scripts/build.sh
       - name: Package
@@ -38,4 +40,4 @@ jobs:
             "aimdb-demo-bundles-$GITHUB_REF_NAME.tar.gz" \
             "aimdb-demo-bundles-$GITHUB_REF_NAME.tar.gz.sha256" \
             --title "$GITHUB_REF_NAME" \
-            --notes "Bundles for the AimDB data contracts demo: pkg/ (LiveHub, LocalNode), pkg-node/ (Node), contracts.json. See README.md, \"Releases\"."
+            --notes "Bundles for the AimDB data contracts demo: pkg/ (LiveHub, LocalNode, SimGateway), pkg-node/ (Node), contracts.json. See README.md, \"Releases\"."

@@ -27,11 +27,15 @@ jobs:
       - name: Format and lints
         run: |
           cargo fmt --all --check
-          cargo clippy --workspace --features live-graphs/hub --all-targets -- -D warnings
-      - name: Host tests (locks, migration, exhibits, protocol, baseline)
-        run: cargo test --workspace --features live-graphs/hub
+          cargo clippy --workspace --features live-graphs/hub,contracts-r3/simulatable --all-targets -- -D warnings
+      - name: Host tests (locks, migration, simulation, exhibits, protocol, baseline)
+        run: cargo test --workspace --features live-graphs/hub,contracts-r3/simulatable
       - name: Contract crates build for a microcontroller
-        run: cargo check -p contracts-r2 -p exhibit-v3 -p exhibit-unbumped --target thumbv7em-none-eabihf
+        run: |
+          cargo check -p contracts-r2 -p contracts-r3 -p exhibit-v3 -p exhibit-unbumped --target thumbv7em-none-eabihf
+          cargo check -p contracts-r3 --features simulatable --target thumbv7em-none-eabihf
+      - name: The phone bundle carries no simulation code
+        run: scripts/check-no-sim.sh
       - name: Browser tests
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner

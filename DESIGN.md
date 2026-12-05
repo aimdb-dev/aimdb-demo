@@ -25,8 +25,14 @@ industry:
 | @2 | `power_mw`, milliwatts; migrated from @1 by `power_w × 1000` | `contracts/r2` |
 | @3 | adds `string_id` | `contracts/exhibits/v3`, newer than the hub |
 
-Each revision crate is immutable once merged and has an `aimdb.lock`. A test
-checks that revision 2 keeps revision 1's shape. Every shape hash a page
+Revision 3 (`contracts/r3`) keeps revision 2's types byte for byte and adds
+one capability: a dev-only `impl Simulatable` for @2, behind its non-default
+`simulatable` feature, which the simulated fleet runs (§5). Its `aimdb.lock`
+is revision 2's: adding a capability does not change the wire format.
+
+Each revision crate is immutable once merged and has an `aimdb.lock`. Tests
+check that revision 2 keeps revision 1's shapes and revision 3 keeps
+revision 2's. Every shape hash a page
 shows comes from these locks: the Rust code reads them through
 `ContractShape::SHAPE`, and every bundle release carries them as
 `contracts.json` for pages elsewhere, generated from the locks while the
@@ -107,14 +113,48 @@ verdict belongs to exactly one sender.
 ## 5. The simulated fleet
 
 A hub with one visitor looks empty, so a hub page can run simulated
-gateways. The hub has a route for each of twelve names (`LiveHub.fleet()`),
-and `hub.node(name)` gives a local node that sends through the same route and
-the same admission as a visitor's node. Its frames never leave the page.
+gateways. Their readings come from the contract itself, through AimDB's
+`Simulatable` trait. The hub has a route for each of twelve names
+(`LiveHub.fleet()`), and `hub.simulate(name, options)` starts one gateway
+there. It has two parts:
 
-aimdb.dev's page runs 3 to 12 of them, one joining or leaving every 5
-minutes, each sending every 2 to 6 seconds, mostly on @1 or @2, now and then
-a single message as @3 or without a contract. Simulated gateways are always
-labelled `sim` and never presented as other visitors.
+1. **A sim graph** (`web/src/sim.rs`): a small AimDB instance with one local
+   record, `sim.power` (revision 3's `PowerReadingV2`, no link), written by
+   `.simulate(SimProfile { interval_ms, params }, rng)`. The impl is a random walk around `baseW` within
+   `± variationW`, in whole watts, so every firmware, @1 included, carries it
+   unchanged. The RNG is a `SmallRng`, seeded from `Math.random()`, or from
+   `options.seed`.
+2. **A node** at the gateway's place, flashed with `options.firmware`, the
+   same node the on-page "Send" button drives. Each reading reaches it as
+   `send(power_mw / 1000)`.
+
+The simulation decides only the next value. The firmware decides the wire
+form, and the route, admission, counters, the contracts switch (§6) and the
+node's own `seq` are the same as for a visitor's phone. An AimDB tap must
+be `Send` and the node is not, so the gateway reads `sim.power` from a task
+on the page's executor and hands each reading to the node as soon as it is
+produced. A reading that arrives while the gateway is being flashed waits
+and goes out with the new firmware. A fleet name is never a local
+node: `hub.node(name)` refuses it, so nobody can push a value into a
+simulated gateway by hand. Its frames never leave the page.
+
+`hub.setFleet(false)` stops every simulated gateway, sim graph and node;
+the counters keep their totals, and `simulate` is refused until
+`hub.setFleet(true)`. aimdb.dev's page has a switch for it, "Simulated fleet",
+on by default and off with `?fleet=off`; with the fleet off only real senders
+and the on-page node remain.
+
+aimdb.dev's page runs 3 to 12 gateways, one joining or leaving every 5
+minutes, each with its own interval (2 to 6 seconds) and base, mostly on @1
+or @2. Now and then it flashes one to `v3` or `none` for a single reading,
+then back. Simulated gateways are always labelled `sim` and never presented
+as other visitors.
+
+**Dev tier.** `Simulatable` lives behind a non-default feature (aimdb design
+041). Only the computer page's bundle, `live-web`, enables
+`contracts-r3/simulatable`; the phone bundle, `node-web`, does not, and
+`scripts/check-no-sim.sh` fails if `rand`, the feature's tracer, appears in
+its dependency graph.
 
 ## 6. Contracts off
 
@@ -165,7 +205,14 @@ the foreground pulls attention away from what the demo is about.
 | Shown | Test |
 |---|---|
 | Every firmware gets its verdict; the admitted value; shapes from the locks | `web/tests/node.rs` `every_firmware_gets_its_own_verdict` |
-| Six senders interleaved, every frame gets its own route's verdict; the graph's per-node firmware, verdict and counters | `web/tests/live.rs` `every_frame_gets_its_own_verdict_while_the_fleet_sends` |
+| Six senders interleaved, the on-page node and five simulated gateways, every frame gets its own route's verdict; the graph's per-node firmware, verdict and counters | `web/tests/live.rs` `every_frame_gets_its_own_verdict_while_the_fleet_sends` |
+| Revision 3 keeps revision 2's shapes byte for byte | `contracts/r3` `keeps_every_shape_of_r2` |
+| The `Simulatable` impl stays in range, outputs whole watts and counts `seq` up | `contracts/r3` `simulated_readings_are_whole_watts_in_bounds` (fixed seed, 1,000 samples) |
+| A simulated @1 gateway is admitted and migrated like a phone; an odd @3 frame is refused | `web/tests/live.rs` `a_simulated_v1_gateway_is_migrated` |
+| Fleet off: no more fleet frames, real senders keep counting, totals stay | `web/tests/live.rs` `fleet_off_leaves_only_real_senders` |
+| A fleet name accepts only `simulate` | `web/tests/live.rs` `fleet_names_only_accept_simulate` |
+| Contracts off: simulated readings go out as untyped JSON on `<place>/raw` | `web/tests/live.rs` `with_contracts_off_the_fleet_sends_untyped_json` |
+| The phone bundle carries no simulation code | `scripts/check-no-sim.sh`, in CI |
 | A send right after a flash arrives; flashing ends the old instance | `web/tests/live.rs` |
 | Contracts off: everything passes, three receivers read it, the counters do not move | `web/tests/live.rs` `with_contracts_off_every_value_passes_and_the_receivers_guess`; `graphs/src/baseline.rs` |
 | The same JSON, three receivers, three numbers; with the contract, one | `graphs/tests/without_contracts.rs` |

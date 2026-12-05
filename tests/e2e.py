@@ -132,7 +132,9 @@ try:
     f = hub.until("raw frame", "const f = (window.lastView?.frames ?? []).find(f => f.place === '1'); return f && f.readings && f")
     r = f["readings"]
     check("contracts off: three receivers, three numbers", (r.get("dashboard"), r["told"], r["lenient"]) == (None, 326, 326000), r)
-    ans = n1.until("raw answer", "const t = document.getElementById('answer').textContent; return t.includes('readings') && t")
+    # Wait for an answer given with contracts off: one with contracts on
+    # carries `"readings": null` and may still be on screen.
+    ans = n1.until("raw answer", "const t = document.getElementById('answer').textContent; return t.includes('\"contracts\": false') && t")
     check("node 1 is told what the receivers read", '"lenient": 326000' in ans, ans.splitlines()[0])
     topics = late.js("return [...new Set(window.rxTopics)].sort()")
     check("place 3 got only its own feedback and the mode", set(topics) <= {"3/feedback", "mode"} and "mode" in topics, topics)

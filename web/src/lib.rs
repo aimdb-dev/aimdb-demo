@@ -1,5 +1,5 @@
 //! The computer page's bundle: the hub, the on-page node and the simulated
-//! fleet's nodes (DESIGN.md §2 to §5).
+//! fleet (DESIGN.md §2 to §5).
 //!
 //! ```js
 //! import init, { LiveHub } from "./pkg/live_web.js";
@@ -10,9 +10,16 @@
 //! const hub = await LiveHub.start("wss://aimdb.dev/bus/<code>?as=hq");
 //! setInterval(() => render(hub.view()), 200);  // counts, admitted, frames
 //! const here = await hub.node("here");         // "No phone? Send from here"
-//! const sim  = await hub.node("roof-east");    // one simulated gateway
 //! await here.flash("v3");                      // v1, v2, v3, unbumped, none
 //! here.send(326);                              // watts
+//!
+//! // One simulated gateway: its readings come from `impl Simulatable`.
+//! const g = await hub.simulate("roof-east", {
+//!   firmware: "v1", intervalMs: 4000, baseW: 320, variationW: 80,
+//! });
+//! await g.flash("v3");                         // same as LocalNode.flash
+//! g.stop();                                    // leaves the fleet
+//! hub.setFleet(false);                         // stops every simulated gateway
 //! ```
 //!
 //! Every verdict is the hub's own: admission updates the route's counters
@@ -28,6 +35,7 @@
 #![cfg(target_arch = "wasm32")]
 
 use aimdb_core::InboundRouteStats;
+use futures_util::future::{AbortHandle, Abortable};
 use live_graphs::baseline::{self, Readings};
 use live_graphs::hub;
 use live_graphs::node::Firmware;
@@ -35,10 +43,14 @@ use live_graphs::wasm::{contracts_on, rt, spawn, Contracts, FlashableNode, Runni
 use live_graphs::{feedback_topic, reading_of, rejected, upgraded, verdict, Bus, Carried, SCHEME};
 use page_connector::ws_bus::BusLink;
 use serde::Serialize;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use wasm_bindgen::prelude::*;
+
+mod sim;
 
 /// Frames the page keeps for its log.
 const KEEP: usize = 60;
@@ -242,6 +254,8 @@ struct LiveView {
     graph: Vec<GraphNode>,
     /// Whether contracts are on.
     contracts: bool,
+    /// Whether the simulated fleet is on.
+    fleet: bool,
     /// Since contracts went off: messages read, and read differently.
     raw: RawCounts,
     /// Newest first.
@@ -255,6 +269,79 @@ pub struct LiveHub {
     link: Option<BusLink>,
     log: Arc<Mutex<Log>>,
     contracts: Contracts,
+    fleet: Fleet,
+}
+
+/// The simulated gateways that are running, by name, and whether the
+/// fleet is on.
+type Fleet = Rc<RefCell<FleetState>>;
+
+struct FleetState {
+    on: bool,
+    running: HashMap<String, Rc<Gateway>>,
+}
+
+/// One simulated gateway: a sim graph and the node it feeds (DESIGN.md §5).
+struct Gateway {
+    node: FlashableNode,
+    graph: Running,
+    /// Ends the task that hands readings to the node.
+    forward: AbortHandle,
+    /// A reading that arrived while the node was being flashed; it goes
+    /// out with the new firmware.
+    pending: Cell<Option<u16>>,
+    flashing: Cell<bool>,
+    stopped: Cell<bool>,
+}
+
+impl Gateway {
+    /// Hands one simulated reading to the node, as soon as it is produced.
+    fn deliver(&self, w: u16) {
+        if self.stopped.get() {
+            return;
+        }
+        if self.flashing.get() {
+            self.pending.set(Some(w));
+        } else {
+            self.node.send(w);
+        }
+    }
+
+    async fn flash(&self, fw: Firmware) {
+        self.flashing.set(true);
+        self.node.flash(fw).await;
+        self.flashing.set(false);
+        if self.stopped.get() {
+            // Stopped while flashing: the flash built a new instance; end it.
+            self.node.stop();
+        } else if let Some(w) = self.pending.take() {
+            self.node.send(w);
+        }
+    }
+
+    fn stop(&self) {
+        self.stopped.set(true);
+        self.forward.abort();
+        self.graph.stop();
+        self.node.stop();
+    }
+}
+
+/// `hub.simulate(name, options)`. Every field is optional.
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct SimOptions {
+    /// `v1`, `v2`, `v3`, `unbumped` or `none`; `v2` when left out.
+    firmware: Option<String>,
+    /// `SimProfile.interval_ms`; 4000 when left out.
+    interval_ms: Option<f64>,
+    /// `RandomWalkParams.base`, in watts; 320 when left out.
+    base_w: Option<f64>,
+    /// `RandomWalkParams.variation`, in watts; 80 when left out.
+    variation_w: Option<f64>,
+    /// A fixed RNG seed, for tests and reproducible screenshots; random
+    /// when left out.
+    seed: Option<f64>,
 }
 
 #[wasm_bindgen]
@@ -376,6 +463,10 @@ impl LiveHub {
         // fleet never reaches a visitor's phone. It sends only feedback to
         // one node and its mode to all.
         let link = (!bus_url.is_empty()).then(|| BusLink::listen(&bus, &bus_url));
+        let fleet: Fleet = Rc::new(RefCell::new(FleetState {
+            on: true,
+            running: HashMap::new(),
+        }));
         let (l, out, on) = (log.clone(), link.clone(), contracts.clone());
         wasm_bindgen_futures::spawn_local(async move {
             let mut tick = 0u32;
@@ -399,6 +490,7 @@ impl LiveHub {
             link,
             log,
             contracts,
+            fleet,
         }
     }
 
@@ -420,15 +512,172 @@ impl LiveHub {
         self.contracts.load(Ordering::Relaxed)
     }
 
-    /// A node in this page: `here` for the on-page node, or a simulated
-    /// gateway from [`FLEET`]. Its frames never leave the page.
+    /// The on-page node, `here`. Its frames never leave the page. A fleet
+    /// name is not a local node: its readings come only from
+    /// [`simulate`](Self::simulate).
     pub async fn node(&self, place: String) -> Result<LocalNode, JsError> {
-        if kind(&place) == "node" || !(place == HERE || FLEET.contains(&place.as_str())) {
-            return Err(JsError::new("a local node is `here` or a fleet name"));
+        if place != HERE {
+            if FLEET.contains(&place.as_str()) {
+                return Err(JsError::new(
+                    "a fleet gateway's readings come from hub.simulate(name, options)",
+                ));
+            }
+            return Err(JsError::new("the local node is `here`"));
         }
         Ok(LocalNode(
             FlashableNode::new(self.bus.clone(), place, self.contracts.clone()).await,
         ))
+    }
+
+    /// Starts one simulated gateway from [`FLEET`] (DESIGN.md §5): a sim
+    /// graph whose readings come from revision 3's `impl Simulatable`, and a
+    /// node at `name` flashed with `options.firmware` that sends each of
+    /// them, through the same route and admission as a visitor's phone.
+    pub async fn simulate(&self, name: String, options: JsValue) -> Result<SimGateway, JsError> {
+        use aimdb_data_contracts::RandomWalkParams;
+        use rand::SeedableRng;
+
+        if !FLEET.contains(&name.as_str()) {
+            return Err(JsError::new(
+                "a simulated gateway is one of LiveHub.fleet()",
+            ));
+        }
+        let o: SimOptions = if options.is_undefined() || options.is_null() {
+            SimOptions::default()
+        } else {
+            // serde_wasm_bindgen reads only the fields it knows: refuse a
+            // misspelt option here rather than ignore it.
+            const KNOWN: [&str; 5] = ["firmware", "intervalMs", "baseW", "variationW", "seed"];
+            let keys = js_sys::Object::keys(options.unchecked_ref::<js_sys::Object>());
+            if let Some(k) = keys
+                .iter()
+                .filter_map(|k| k.as_string())
+                .find(|k| !KNOWN.contains(&k.as_str()))
+            {
+                return Err(JsError::new(&format!("unknown option `{k}`")));
+            }
+            serde_wasm_bindgen::from_value(options)?
+        };
+        let fw = o.firmware.as_deref().unwrap_or("v2");
+        let fw = Firmware::parse(fw)
+            .ok_or_else(|| JsError::new("firmware is v1, v2, v3, unbumped or none"))?;
+        let interval_ms = o.interval_ms.unwrap_or(4000.0);
+        let base = o.base_w.unwrap_or(320.0);
+        let variation = o.variation_w.unwrap_or(80.0);
+        if !(50.0..=3_600_000.0).contains(&interval_ms) {
+            return Err(JsError::new("intervalMs is 50 to 3600000"));
+        }
+        if !(0.0..=f64::from(u16::MAX)).contains(&base) {
+            return Err(JsError::new("baseW is 0 to 65535"));
+        }
+        if !(0.0..=f64::from(u16::MAX)).contains(&variation) {
+            return Err(JsError::new("variationW is 0 to 65535"));
+        }
+        let seed = o
+            .seed
+            .unwrap_or_else(|| js_sys::Math::random() * 9_007_199_254_740_992.0);
+        {
+            let f = self.fleet.borrow();
+            if !f.on {
+                return Err(JsError::new("the fleet is off: hub.setFleet(true) first"));
+            }
+            if f.running.contains_key(&name) {
+                return Err(JsError::new("this gateway is running: stop it first"));
+            }
+        }
+        let node = FlashableNode::new(self.bus.clone(), name.clone(), self.contracts.clone()).await;
+        if fw != Firmware::V2 {
+            node.flash(fw).await;
+        }
+        let params = RandomWalkParams {
+            base,
+            variation,
+            ..RandomWalkParams::default()
+        };
+        let rng = rand::rngs::SmallRng::seed_from_u64(seed as u64);
+        let (graph, mut reader) = sim::start(interval_ms as u64, params, rng).await;
+        let (forward, registration) = AbortHandle::new_pair();
+        let g = Rc::new(Gateway {
+            node,
+            graph,
+            forward,
+            pending: Cell::new(None),
+            flashing: Cell::new(false),
+            stopped: Cell::new(false),
+        });
+        // The node is not `Send`, so no AimDB tap can hold it; a task on the
+        // page's executor can. Each reading reaches the node as soon as the
+        // sim graph produces it.
+        let weak = Rc::downgrade(&g);
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = Abortable::new(
+                async move {
+                    loop {
+                        match reader.recv().await {
+                            Ok(v) => match weak.upgrade() {
+                                Some(g) => g.deliver(sim::watts(&v.value)),
+                                None => break,
+                            },
+                            // Fell behind: the next reading is still good.
+                            Err(aimdb_core::DbError::BufferLagged { .. }) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                },
+                registration,
+            )
+            .await;
+        });
+        // Checked again: the fleet may have been switched off, or the name
+        // taken, while this gateway was starting.
+        let mut f = self.fleet.borrow_mut();
+        if !f.on || f.running.contains_key(&name) {
+            g.stop();
+            return Err(JsError::new(if f.on {
+                "this gateway is running: stop it first"
+            } else {
+                "the fleet is off: hub.setFleet(true) first"
+            }));
+        }
+        f.running.insert(name, g.clone());
+        Ok(SimGateway {
+            g,
+            fleet: self.fleet.clone(),
+        })
+    }
+
+    /// Switches the simulated fleet on or off. Off stops every simulated
+    /// gateway; the counters keep their totals. On lets the page start
+    /// gateways again with [`simulate`](Self::simulate).
+    #[wasm_bindgen(js_name = setFleet)]
+    pub fn set_fleet(&self, on: bool) {
+        let stopped: Vec<Rc<Gateway>> = {
+            let mut f = self.fleet.borrow_mut();
+            f.on = on;
+            if on {
+                return;
+            }
+            f.running.drain().map(|(_, g)| g).collect()
+        };
+        stopped.iter().for_each(|g| g.stop());
+    }
+
+    /// Whether the simulated fleet is on.
+    #[wasm_bindgen(js_name = fleetOn)]
+    pub fn fleet_on(&self) -> bool {
+        self.fleet.borrow().on
+    }
+
+    /// What the simulated fleet's readings come from, for the page.
+    #[wasm_bindgen(js_name = simulatedBy)]
+    pub fn simulated_by() -> String {
+        use aimdb_data_contracts::SchemaType;
+        type T = contracts_r3::PowerReadingV2;
+        format!(
+            "{}@{} \u{b7} impl Simulatable (contracts/r3)",
+            <T as SchemaType>::NAME,
+            <T as SchemaType>::VERSION
+        )
     }
 
     /// The simulated fleet's names.
@@ -540,13 +789,14 @@ impl LiveHub {
             admitted_at,
             graph,
             contracts: self.contracts(),
+            fleet: self.fleet_on(),
             raw: l.raw,
             frames,
         })?)
     }
 }
 
-/// A node in the computer page: the on-page node or a simulated gateway.
+/// The on-page node.
 #[wasm_bindgen]
 pub struct LocalNode(FlashableNode);
 
@@ -580,9 +830,58 @@ impl LocalNode {
         self.0.resend()
     }
 
-    /// Stops the node for good: a simulated gateway that leaves the fleet.
+    /// Stops the node for good.
     pub fn stop(&self) {
         self.0.stop();
+    }
+}
+
+/// One simulated gateway (DESIGN.md §5): `hub.simulate(name, options)`.
+/// Its readings come from `impl Simulatable`; they cannot be sent by hand.
+#[wasm_bindgen]
+pub struct SimGateway {
+    g: Rc<Gateway>,
+    fleet: Fleet,
+}
+
+#[wasm_bindgen]
+impl SimGateway {
+    /// Flashes new firmware, as `LocalNode.flash` does. Readings produced
+    /// meanwhile wait and go out with the new firmware.
+    pub async fn flash(&self, firmware: String) -> Result<(), JsError> {
+        let fw = Firmware::parse(&firmware)
+            .ok_or_else(|| JsError::new("firmware is v1, v2, v3, unbumped or none"))?;
+        if self.g.stopped.get() {
+            return Err(JsError::new("this gateway has stopped"));
+        }
+        self.g.flash(fw).await;
+        Ok(())
+    }
+
+    pub fn firmware(&self) -> String {
+        self.g.node.firmware().into()
+    }
+
+    pub fn place(&self) -> String {
+        self.g.node.place().into()
+    }
+
+    /// Whether the gateway is still running: false after `stop()` or
+    /// `hub.setFleet(false)`.
+    pub fn running(&self) -> bool {
+        !self.g.stopped.get()
+    }
+
+    /// Leaves the fleet: stops the sim graph and the node. The name can be
+    /// simulated again.
+    pub fn stop(&self) {
+        let mut f = self.fleet.borrow_mut();
+        let name = self.g.node.place();
+        if f.running.get(name).is_some_and(|g| Rc::ptr_eq(g, &self.g)) {
+            f.running.remove(name);
+        }
+        drop(f);
+        self.g.stop();
     }
 }
 

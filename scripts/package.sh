@@ -3,7 +3,7 @@
 # demo pages are served with:
 #
 #   aimdb-demo-bundles-<version>.tar.gz
-#     pkg/            live_web.js, live_web_bg.wasm, .d.ts: LiveHub, LocalNode (the hub's page)
+#     pkg/            live_web.js, live_web_bg.wasm, .d.ts: LiveHub, LocalNode, SimGateway (the hub's page)
 #     pkg-node/       node_web.js, node_web_bg.wasm, .d.ts: Node (a phone)
 #     contracts.json  shape hashes from the aimdb.lock files, generated here (tools/contracts-json)
 #     VERSION, LICENSE
