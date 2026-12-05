@@ -35,6 +35,7 @@
 #![cfg(target_arch = "wasm32")]
 
 use aimdb_core::InboundRouteStats;
+use futures_util::future::{AbortHandle, Abortable};
 use live_graphs::baseline::{self, Readings};
 use live_graphs::hub;
 use live_graphs::node::Firmware;
@@ -284,29 +285,45 @@ struct FleetState {
 struct Gateway {
     node: FlashableNode,
     graph: Running,
-    queue: sim::Queue,
-    /// Readings wait in the queue while the node is being flashed.
+    /// Ends the task that hands readings to the node.
+    forward: AbortHandle,
+    /// A reading that arrived while the node was being flashed; it goes
+    /// out with the new firmware.
+    pending: Cell<Option<u16>>,
     flashing: Cell<bool>,
     stopped: Cell<bool>,
 }
 
 impl Gateway {
-    /// Hands queued readings to the node: the hub's send tick calls it.
-    fn drain(&self) {
-        if self.flashing.get() || self.stopped.get() {
+    /// Hands one simulated reading to the node, as soon as it is produced.
+    fn deliver(&self, w: u16) {
+        if self.stopped.get() {
             return;
         }
-        let ready: Vec<u16> = self.queue.lock().unwrap().drain(..).collect();
-        for w in ready {
+        if self.flashing.get() {
+            self.pending.set(Some(w));
+        } else {
+            self.node.send(w);
+        }
+    }
+
+    async fn flash(&self, fw: Firmware) {
+        self.flashing.set(true);
+        self.node.flash(fw).await;
+        self.flashing.set(false);
+        if self.stopped.get() {
+            // Stopped while flashing: the flash built a new instance; end it.
+            self.node.stop();
+        } else if let Some(w) = self.pending.take() {
             self.node.send(w);
         }
     }
 
     fn stop(&self) {
         self.stopped.set(true);
+        self.forward.abort();
         self.graph.stop();
         self.node.stop();
-        self.queue.lock().unwrap().clear();
     }
 }
 
@@ -450,14 +467,10 @@ impl LiveHub {
             on: true,
             running: HashMap::new(),
         }));
-        let (l, out, on, fl) = (log.clone(), link.clone(), contracts.clone(), fleet.clone());
+        let (l, out, on) = (log.clone(), link.clone(), contracts.clone());
         wasm_bindgen_futures::spawn_local(async move {
             let mut tick = 0u32;
             loop {
-                // Simulated readings reach their nodes here, within one
-                // tick of the sim graph producing them (DESIGN.md §4.2).
-                let gateways: Vec<Rc<Gateway>> = fl.borrow().running.values().cloned().collect();
-                gateways.iter().for_each(|g| g.drain());
                 let mut frames = std::mem::take(&mut l.lock().unwrap().outbox);
                 if tick.is_multiple_of(MODE_EVERY) {
                     frames.push((line_protocol::MODE.into(), mode(on.load(Ordering::Relaxed))));
@@ -582,13 +595,38 @@ impl LiveHub {
             ..RandomWalkParams::default()
         };
         let rng = rand::rngs::SmallRng::seed_from_u64(seed as u64);
-        let (graph, queue) = sim::start(interval_ms as u64, params, rng).await;
+        let (graph, mut reader) = sim::start(interval_ms as u64, params, rng).await;
+        let (forward, registration) = AbortHandle::new_pair();
         let g = Rc::new(Gateway {
             node,
             graph,
-            queue,
+            forward,
+            pending: Cell::new(None),
             flashing: Cell::new(false),
             stopped: Cell::new(false),
+        });
+        // The node is not `Send`, so no AimDB tap can hold it; a task on the
+        // page's executor can. Each reading reaches the node as soon as the
+        // sim graph produces it.
+        let weak = Rc::downgrade(&g);
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = Abortable::new(
+                async move {
+                    loop {
+                        match reader.recv().await {
+                            Ok(v) => match weak.upgrade() {
+                                Some(g) => g.deliver(sim::watts(&v.value)),
+                                None => break,
+                            },
+                            // Fell behind: the next reading is still good.
+                            Err(aimdb_core::DbError::BufferLagged { .. }) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                },
+                registration,
+            )
+            .await;
         });
         // Checked again: the fleet may have been switched off, or the name
         // taken, while this gateway was starting.
@@ -816,13 +854,7 @@ impl SimGateway {
         if self.g.stopped.get() {
             return Err(JsError::new("this gateway has stopped"));
         }
-        self.g.flashing.set(true);
-        self.g.node.flash(fw).await;
-        self.g.flashing.set(false);
-        // Stopped while flashing: the flash built a new instance; end it.
-        if self.g.stopped.get() {
-            self.g.node.stop();
-        }
+        self.g.flash(fw).await;
         Ok(())
     }
 

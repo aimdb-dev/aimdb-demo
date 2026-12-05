@@ -28,8 +28,8 @@ contracts-r3 = { workspace = true, features = ["simulatable"] }
 aimdb-data-contracts = { workspace = true, features = ["simulatable"] }
 aimdb-wasm-adapter = { workspace = true, features = ["wasm-runtime"] }
 rand = { workspace = true }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 web-sys = { version = "0.3", features = ["Window"] }

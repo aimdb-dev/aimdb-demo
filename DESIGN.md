@@ -120,8 +120,7 @@ there. It has two parts:
 
 1. **A sim graph** (`web/src/sim.rs`): a small AimDB instance with one local
    record, `sim.power` (revision 3's `PowerReadingV2`, no link), written by
-   `.simulate(SimProfile { interval_ms, params }, rng)`, and a tap that hands
-   each reading on. The impl is a random walk around `baseW` within
+   `.simulate(SimProfile { interval_ms, params }, rng)`. The impl is a random walk around `baseW` within
    `± variationW`, in whole watts, so every firmware, @1 included, carries it
    unchanged. The RNG is a `SmallRng`, seeded from `Math.random()`, or from
    `options.seed`.
@@ -131,10 +130,11 @@ there. It has two parts:
 
 The simulation decides only the next value. The firmware decides the wire
 form, and the route, admission, counters, the contracts switch (§6) and the
-node's own `seq` are the same as for a visitor's phone. The node is not
-`Send`, the tap is, so the tap queues readings (at most 8, the oldest
-dropped) and the hub's 50 ms send tick hands them to the node. While a
-gateway is being flashed its readings wait. A fleet name is never a local
+node's own `seq` are the same as for a visitor's phone. An AimDB tap must
+be `Send` and the node is not, so the gateway reads `sim.power` from a task
+on the page's executor and hands each reading to the node as soon as it is
+produced. A reading that arrives while the gateway is being flashed waits
+and goes out with the new firmware. A fleet name is never a local
 node: `hub.node(name)` refuses it, so nobody can push a value into a
 simulated gateway by hand. Its frames never leave the page.
 
